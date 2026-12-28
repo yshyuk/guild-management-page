@@ -29,6 +29,18 @@ async function membersByLogIds(db: DB, logIds: number[]): Promise<Map<number, st
   return byLog;
 }
 
+// 날짜·컨텐츠당 1건. 확인과 쓰기를 한 SQL 문장에 넣어 동시 저장도 한쪽만 통과시킨다.
+// (유니크 인덱스는 운영 DB 의 기존 중복 행을 정리한 뒤에야 만들 수 있다)
+async function idForSlot(d1: D1Database, date: string, content: string, exceptId = 0) {
+  const row = await d1
+    .prepare('SELECT id FROM miss_logs WHERE date = ? AND content = ? AND id <> ? ORDER BY id LIMIT 1')
+    .bind(date, content, exceptId)
+    .first<{ id: number }>();
+  return row?.id;
+}
+
+const duplicateBody = (id: number | undefined) => ({ error: 'Miss log already exists', id });
+
 async function loadLog(db: DB, id: number) {
   const [log] = await db.select().from(missLogs).where(eq(missLogs.id, id));
   if (!log) return null;
@@ -78,15 +90,22 @@ app.post('/', async (c) => {
   const memberIds = body.memberIds ?? [];
   const db = getDb(c.env.DB);
 
-  const [created] = await db
-    .insert(missLogs)
-    .values({ date: body.date, content: body.content })
-    .returning();
-
-  if (memberIds.length > 0) {
-    await db
-      .insert(missLogMembers)
-      .values(memberIds.map((memberId) => ({ missLogId: created.id, memberId })));
+  // 헤더와 명단을 한 트랜잭션에서 쓴다. 첫 INSERT가 0행이면 기존 명단을 건드리지 않는다.
+  const [inserted] = await c.env.DB.batch<{ id: number }>([
+    c.env.DB.prepare(
+      `INSERT INTO miss_logs (date, content) SELECT ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM miss_logs WHERE date = ? AND content = ?)
+       RETURNING id`,
+    ).bind(body.date, body.content, body.date, body.content),
+    c.env.DB.prepare(
+      `INSERT INTO miss_log_members (miss_log_id, member_id)
+       SELECT l.id, m.value FROM miss_logs l CROSS JOIN json_each(?) m
+       WHERE changes() = 1 AND l.date = ? AND l.content = ?`,
+    ).bind(JSON.stringify(memberIds), body.date, body.content),
+  ]);
+  const created = inserted.results[0];
+  if (!created) {
+    return c.json(duplicateBody(await idForSlot(c.env.DB, body.date, body.content)), 409);
   }
 
   const result = await loadLog(db, created.id);
@@ -100,21 +119,32 @@ app.patch('/:id', async (c) => {
   const body = await c.req.json<LogBody>();
   const db = getDb(c.env.DB);
 
-  const data: { date?: string; content?: ContentType } = {};
-  if (body.date) data.date = body.date;
-  if (body.content) data.content = body.content;
-  if (Object.keys(data).length > 0) {
-    await db.update(missLogs).set(data).where(eq(missLogs.id, id));
-  }
+  const current = await loadLog(db, id);
+  if (!current) return c.json({ error: 'Miss log not found' }, 404);
 
+  const date = body.date || current.date;
+  const content = body.content || current.content;
+  // 기존 중복 행은 제자리에서 편집할 수 있다. 이동이 거절되면 명단도 그대로 둔다.
+  const writes = [
+    c.env.DB.prepare(
+      `UPDATE miss_logs SET date = ?, content = ?
+       WHERE id = ? AND ((date = ? AND content = ?) OR
+         NOT EXISTS (SELECT 1 FROM miss_logs WHERE date = ? AND content = ? AND id <> ?))
+       RETURNING id`,
+    ).bind(date, content, id, date, content, date, content, id),
+  ];
   if (Array.isArray(body.memberIds)) {
-    await db.delete(missLogMembers).where(eq(missLogMembers.missLogId, id));
-    if (body.memberIds.length > 0) {
-      await db
-        .insert(missLogMembers)
-        .values(body.memberIds.map((memberId) => ({ missLogId: id, memberId })));
-    }
+    const matched = 'SELECT id FROM miss_logs WHERE id = ? AND date = ? AND content = ?';
+    writes.push(
+      c.env.DB.prepare(`DELETE FROM miss_log_members WHERE miss_log_id IN (${matched})`).bind(id, date, content),
+      c.env.DB.prepare(
+        `INSERT INTO miss_log_members (miss_log_id, member_id)
+         SELECT l.id, m.value FROM (${matched}) l CROSS JOIN json_each(?) m`,
+      ).bind(id, date, content, JSON.stringify(body.memberIds)),
+    );
   }
+  const [changed] = await c.env.DB.batch(writes);
+  if (!changed.results.length) return c.json(duplicateBody(await idForSlot(c.env.DB, date, content, id)), 409);
 
   const result = await loadLog(db, id);
   if (!result) return c.json({ error: 'Miss log not found' }, 404);

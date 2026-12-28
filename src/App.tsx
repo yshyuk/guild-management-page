@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Calendar,
@@ -65,6 +65,7 @@ import type {
 } from '@/lib/types';
 import { applyMark, type PeriodKind, type PendingMark } from '@/lib/periodMark';
 import { useAuth } from '@/lib/auth';
+import { fetchEntryMatches, pickEntry } from '@/lib/missEntry';
 
 type TabValue = 'dashboard' | 'input' | 'score' | 'stats' | 'manage';
 
@@ -85,6 +86,12 @@ export default function App() {
   const [rangeStart, setRangeStart] = useState<string>(initialRange.start);
   const [rangeEnd, setRangeEnd] = useState<string>(initialRange.end);
   const [selectedLogId, setSelectedLogId] = useState<number | null>(null);
+  const selectedLogIdRef = useRef(selectedLogId);
+  selectedLogIdRef.current = selectedLogId;
+  // 입력 날짜·컨텐츠의 기존 기록. key 가 지금 선택과 다르면 아직 조회 중이다.
+  const [entryLookup, setEntryLookup] = useState<{ key: string; failed: boolean; matches: MissLog[] } | null>(null);
+  const [lookupNonce, setLookupNonce] = useState(0);
+  const [conflictKey, setConflictKey] = useState<string | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(today);
   const [selectedContent, setSelectedContent] = useState<ContentType>('길드전');
   const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
@@ -261,20 +268,50 @@ export default function App() {
       .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name, 'ko'));
   }, [activeMembers, logs, rangeStart, rangeEnd]);
 
+  const entryKey = `${selectedDate}|${selectedContent}`;
+  const currentLookup = entryLookup?.key === entryKey ? entryLookup : null;
+  const entryMatches = currentLookup?.matches ?? [];
+  const lookupLoading = !currentLookup;
+  const lookupFailed = currentLookup?.failed ?? false;
+  // 기존 기록을 확인하지 못한 상태에서는 새 기록을 만들지 않는다.
+  const [entrySaving, setEntrySaving] = useState(false);
+  const [writeError, setWriteError] = useState(false);
+  const entryLocked = entrySaving || lookupLoading || lookupFailed;
+
   useEffect(() => {
-    const matchedLog = logs.find((log) => log.date === selectedDate && log.content === selectedContent);
-    if (matchedLog) {
-      setSelectedLogId((prev) => (prev === matchedLog.id ? prev : matchedLog.id));
-      setSelectedMembers((prev) => {
-        const isSameLength = prev.length === matchedLog.members.length;
-        const isSameMembers = isSameLength && prev.every((m, i) => m === matchedLog.members[i]);
-        return isSameMembers ? prev : matchedLog.members;
+    setEntryLookup(null);
+    setWriteError(false);
+    if (!selectedDate) return;
+    const key = `${selectedDate}|${selectedContent}`;
+    const controller = new AbortController();
+    fetchEntryMatches(selectedDate, selectedContent, controller.signal)
+      .then((matches) => {
+        if (controller.signal.aborted) return;
+        const picked = pickEntry(matches, selectedLogIdRef.current);
+        setEntryLookup({ key, failed: false, matches });
+        setSelectedLogId(picked?.id ?? null);
+        setSelectedMembers(picked?.members ?? []);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        console.error(error);
+        setEntryLookup({ key, failed: true, matches: [] });
       });
-      return;
-    }
-    setSelectedLogId(null);
-    setSelectedMembers([]);
-  }, [logs, selectedDate, selectedContent]);
+    return () => controller.abort();
+  }, [selectedDate, selectedContent, lookupNonce]);
+
+  // 저장·삭제 결과를 현황판 목록과 입력 탭 조회 결과에 함께 반영한다.
+  const replaceLog = (updated: MissLog) => {
+    const swap = (list: MissLog[]) => list.map((log) => (log.id === updated.id ? updated : log));
+    setLogs(swap);
+    setEntryLookup((prev) => (prev ? { ...prev, matches: swap(prev.matches) } : prev));
+  };
+
+  const removeLog = (id: number) => {
+    const drop = (list: MissLog[]) => list.filter((log) => log.id !== id);
+    setLogs(drop);
+    setEntryLookup((prev) => (prev ? { ...prev, matches: drop(prev.matches) } : prev));
+  };
 
   // ── 경고 ──────────────────────────────────────────────
   const sortWarnings = (list: Warning[]): Warning[] =>
@@ -368,6 +405,17 @@ export default function App() {
           })),
         );
         setSelectedMembers((prev) => prev.map((n) => (n === previousName ? updated.name : n)));
+        setEntryLookup((prev) =>
+          prev
+            ? {
+                ...prev,
+                matches: prev.matches.map((log) => ({
+                  ...log,
+                  members: log.members.map((n) => (n === previousName ? updated.name : n)),
+                })),
+              }
+            : prev,
+        );
         setWarnings((prev) =>
           prev.map((w) => (w.memberName === previousName ? { ...w, memberName: updated.name } : w)),
         );
@@ -411,18 +459,22 @@ export default function App() {
   };
 
   const loadNewEntry = (dateStr: string) => {
+    if (entrySaving) return;
     setSelectedLogId(null);
     setSelectedDate(dateStr);
     setSelectedContent('길드전');
     setSelectedMembers([]);
+    setLookupNonce((n) => n + 1);
     switchTabWithScrollTop('input');
   };
 
   const loadExistingEntry = (log: MissLog) => {
+    if (entrySaving) return;
     setSelectedLogId(log.id);
     setSelectedDate(log.date);
     setSelectedContent(log.content);
     setSelectedMembers(log.members);
+    setLookupNonce((n) => n + 1);
     switchTabWithScrollTop('input');
   };
 
@@ -431,27 +483,42 @@ export default function App() {
   };
 
   const deleteSelectedEntry = async () => {
-    if (!selectedLogId) return;
+    if (!selectedLogId || entryLocked) return;
+    setEntrySaving(true);
+    setWriteError(false);
     try {
       const res = await fetch(`/api/miss-logs/${selectedLogId}`, { method: 'DELETE' });
       if (!res.ok) throw new Error('Failed to delete miss log');
-      setLogs((prev) => prev.filter((log) => log.id !== selectedLogId));
+      removeLog(selectedLogId);
+      setLookupNonce((n) => n + 1);
       setSelectedLogId(null);
       setSelectedMembers([]);
     } catch (error) {
       console.error(error);
+      setWriteError(true);
+    } finally {
+      setEntrySaving(false);
     }
   };
 
   const saveEntry = async () => {
+    if (!selectedDate || entryLocked) return;
     const memberIds = selectedMembers
       .map((name) => memberNameIdMap.get(name))
       .filter((id): id is number => typeof id === 'number');
+    if (memberIds.length !== selectedMembers.length) {
+      setWriteError(true);
+      return;
+    }
+    setEntrySaving(true);
+    setWriteError(false);
     try {
       if (selectedLogId && selectedMembers.length === 0) {
+        if (!window.confirm('명단이 비어 있습니다. 이 기록을 삭제할까요?')) return;
         const res = await fetch(`/api/miss-logs/${selectedLogId}`, { method: 'DELETE' });
         if (!res.ok) throw new Error('Failed to delete miss log');
-        setLogs((prev) => prev.filter((log) => log.id !== selectedLogId));
+        removeLog(selectedLogId);
+        setLookupNonce((n) => n + 1);
         setSelectedLogId(null);
         return;
       }
@@ -463,21 +530,13 @@ export default function App() {
         });
         if (!res.ok) throw new Error('Failed to update miss log');
         const updated = (await res.json()) as MissLog;
-        setLogs((prev) => prev.map((log) => (log.id === updated.id ? updated : log)));
+        replaceLog(updated);
         return;
       }
       if (selectedMembers.length === 0) return;
-      const duplicate = logs.find((log) => log.date === selectedDate && log.content === selectedContent);
-      if (duplicate) {
-        const res = await fetch(`/api/miss-logs/${duplicate.id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ date: selectedDate, content: selectedContent, memberIds }),
-        });
-        if (!res.ok) throw new Error('Failed to update duplicate miss log');
-        const updated = (await res.json()) as MissLog;
-        setSelectedLogId(updated.id);
-        setLogs((prev) => prev.map((log) => (log.id === updated.id ? updated : log)));
+      // 기존 기록을 임의로 골라 덮어쓰지 않는다.
+      if (entryMatches.length) {
+        setLookupNonce((n) => n + 1);
         return;
       }
       const res = await fetch('/api/miss-logs', {
@@ -485,14 +544,24 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ date: selectedDate, content: selectedContent, memberIds }),
       });
+      if (res.status === 409) {
+        // 그 사이에 다른 곳에서 저장됐다. 덮어쓰지 않고 기존 명단을 불러온다.
+        setConflictKey(entryKey);
+        setLookupNonce((n) => n + 1);
+        return;
+      }
       if (!res.ok) throw new Error('Failed to create miss log');
       const created = (await res.json()) as MissLog;
       if (isWithin(created.date, rangeStart, rangeEnd)) {
         setLogs((prev) => [...prev, created].sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id));
       }
+      setEntryLookup((prev) => (prev?.key === entryKey ? { ...prev, matches: [...prev.matches, created] } : prev));
       setSelectedLogId(created.id);
     } catch (error) {
       console.error(error);
+      setWriteError(true);
+    } finally {
+      setEntrySaving(false);
     }
   };
 
@@ -960,13 +1029,24 @@ export default function App() {
               <Card className="rounded-[28px] border-0 shadow-sm">
                 <CardHeader>
                   <CardTitle className="text-xl">미참 입력</CardTitle>
-                  <CardDescription>{selectedLogId ? '기존 입력 수정 모드입니다.' : '새 입력 모드입니다.'}</CardDescription>
+                  <CardDescription>
+                    {selectedLogId
+                      ? '기존 입력 수정 모드입니다.'
+                      : !selectedDate
+                        ? '날짜를 선택하세요.'
+                        : lookupLoading
+                          ? '기존 기록을 확인하는 중입니다.'
+                          : lookupFailed
+                            ? '기존 기록을 확인하지 못했습니다.'
+                            : '새 입력 모드입니다.'}
+                  </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-5">
                   <div className="space-y-2">
                     <label className="text-sm font-medium">날짜</label>
                     <Input
                       type="date"
+                      disabled={entrySaving}
                       value={selectedDate}
                       onChange={(e) => {
                         const nextDate = e.target.value;
@@ -982,6 +1062,7 @@ export default function App() {
                   <div className="space-y-2">
                     <label className="text-sm font-medium">컨텐츠</label>
                     <Select
+                      disabled={entrySaving}
                       value={selectedContent}
                       onValueChange={(value) => {
                         const nextContent = value as ContentType;
@@ -1013,12 +1094,29 @@ export default function App() {
                         : <span className="text-sm text-zinc-400">아직 선택된 인원이 없습니다.</span>}
                     </div>
                   </div>
+                  {writeError && <div role="alert">저장하지 못했습니다. 길드원 명단과 기록을 다시 확인하세요.</div>}
+                  {lookupFailed && (
+                    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+                      <span>조회에 실패해 새로 저장할 수 없습니다.</span>
+                      <Button variant="outline" className="rounded-2xl" onClick={() => setLookupNonce((n) => n + 1)}>다시 조회</Button>
+                    </div>
+                  )}
+                  {conflictKey === entryKey && (
+                    <div role="alert" className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+                      이미 저장된 기록이 있어 저장하지 않고 불러왔습니다. 명단을 확인한 뒤 수정하세요.
+                    </div>
+                  )}
+                  {entryMatches.length > 1 && (
+                    <div role="alert" className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+                      같은 날짜·컨텐츠 기록이 {entryMatches.length}건 있습니다. 현황판에서 각 기록의 명단을 비교하세요.
+                    </div>
+                  )}
                   <div className="flex flex-wrap gap-3">
-                    <Button onClick={saveEntry} className="rounded-2xl px-6">{selectedLogId ? '수정' : '저장'}</Button>
-                    <Button variant="outline" className="rounded-2xl" onClick={() => { setSelectedLogId(null); setSelectedMembers([]); }}>
+                    <Button onClick={saveEntry} disabled={entryLocked} className="rounded-2xl px-6">{selectedLogId ? '수정' : '저장'}</Button>
+                    <Button variant="outline" className="rounded-2xl" disabled={entryLocked} onClick={() => setSelectedMembers([])}>
                       선택 초기화
                     </Button>
-                    <Button variant="outline" className="rounded-2xl" onClick={deleteSelectedEntry} disabled={!selectedLogId}>
+                    <Button variant="outline" className="rounded-2xl" onClick={deleteSelectedEntry} disabled={entryLocked || !selectedLogId}>
                       <Trash2 className="mr-2 h-4 w-4" />삭제
                     </Button>
                     <Button variant="outline" className="rounded-2xl" onClick={() => switchTabWithScrollTop('dashboard')}>
@@ -1045,8 +1143,9 @@ export default function App() {
                           <button
                             type="button"
                             key={member.id}
+                            disabled={entryLocked}
                             onClick={() => toggleMember(member.name)}
-                            className={['flex items-center justify-between rounded-2xl border px-4 py-3 text-left transition', checked ? 'border-zinc-900 bg-zinc-900 text-white' : 'border-zinc-200 bg-white hover:bg-zinc-50'].join(' ')}
+                            className={['flex items-center justify-between rounded-2xl border px-4 py-3 text-left transition disabled:opacity-50', checked ? 'border-zinc-900 bg-zinc-900 text-white' : 'border-zinc-200 bg-white hover:bg-zinc-50'].join(' ')}
                           >
                             <div>
                               <div className="font-medium">{member.name}</div>
