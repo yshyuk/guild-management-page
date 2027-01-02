@@ -432,6 +432,12 @@ export default function App() {
       const res = await fetch(`/api/members/${memberId}`, { method: 'DELETE' });
       if (!res.ok) throw new Error('Failed to delete member');
       setMembers((prev) => prev.filter((m) => m.id !== memberId));
+      // 서버가 지난 기록의 명단에서도 지우므로 화면에 남은 이름을 함께 뺀다. 남으면 그 기록을 저장할 수 없다.
+      const dropMember = (list: MissLog[]) =>
+        list.map((log) => ({ ...log, members: log.members.filter((n) => n !== memberName) }));
+      setLogs(dropMember);
+      setEntryLookup((prev) => (prev ? { ...prev, matches: dropMember(prev.matches) } : prev));
+      setSelectedMembers((prev) => prev.filter((n) => n !== memberName));
       setWarnings((prev) => prev.filter((w) => w.memberId !== memberId));
       if (editingMemberId === memberId) cancelEditMember();
     } catch (error) {
@@ -486,6 +492,7 @@ export default function App() {
     if (!selectedLogId || entryLocked) return;
     setEntrySaving(true);
     setWriteError(false);
+    setConflictKey(null);
     try {
       const res = await fetch(`/api/miss-logs/${selectedLogId}`, { method: 'DELETE' });
       if (!res.ok) throw new Error('Failed to delete miss log');
@@ -512,6 +519,7 @@ export default function App() {
     }
     setEntrySaving(true);
     setWriteError(false);
+    setConflictKey(null);
     try {
       if (selectedLogId && selectedMembers.length === 0) {
         if (!window.confirm('명단이 비어 있습니다. 이 기록을 삭제할까요?')) return;
