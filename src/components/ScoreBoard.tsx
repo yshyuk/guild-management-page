@@ -615,22 +615,23 @@ export default function ScoreBoard({ type, members }: Props) {
                   })}
                 </div>
               )}
-              <div className={`${isGuild ? 'hidden overflow-x-auto md:block' : 'overflow-hidden'} rounded-2xl border border-zinc-200`}>
-                <div className={`grid ${gridCols} ${isGuild ? 'min-w-[860px]' : ''} bg-zinc-50 px-3 py-3 text-xs font-semibold text-zinc-600`}>
-                  <div>{sortHeader(`${type} 점수변동`, 'name')}</div>
-                  <div>{sortHeader('점수', 'score', 'right')}</div>
-                  <div className="text-right">변동</div>
+              <div className={`${isGuild ? 'hidden md:block' : ''} overflow-hidden rounded-2xl border border-zinc-200`}>
+                {/* 가로·세로 스크롤을 한 영역에 두고 제목 행과 이름 열만 고정한다 */}
+                <div className="max-h-[680px] overflow-auto">
+                <div className={`sticky top-0 z-20 grid ${gridCols} ${isGuild ? 'min-w-[860px]' : ''} bg-zinc-50 pr-3 text-xs font-semibold text-zinc-600`}>
+                  <div className="sticky left-0 bg-zinc-50 py-3 pl-3">{sortHeader(`${type} 점수변동`, 'name')}</div>
+                  <div className="py-3">{sortHeader('점수', 'score', 'right')}</div>
+                  <div className="py-3 text-right">변동</div>
                   {isGuild && (
                     <>
-                      <div className="text-center">5판 입력</div>
-                      <div className="text-center">전적</div>
-                      <div>{sortHeader('승률', 'winrate', 'right')}</div>
-                      <div className="text-center">최근 입력</div>
-                      <div className="text-center">액션</div>
+                      <div className="py-3 text-center">5판 입력</div>
+                      <div className="py-3 text-center">전적</div>
+                      <div className="py-3">{sortHeader('승률', 'winrate', 'right')}</div>
+                      <div className="py-3 text-center">최근 입력</div>
+                      <div className="py-3 text-center">액션</div>
                     </>
                   )}
                 </div>
-                <div className="max-h-[680px] overflow-auto">
                   {sortedMembers.map((member, idx) => {
                     const score = getScore(member.id);
                     const delta = computeDelta(score, prevMap?.get(member.id) ?? null);
@@ -641,10 +642,11 @@ export default function ScoreBoard({ type, members }: Props) {
                     return (
                       <div
                         key={member.id}
-                        className={`grid ${gridCols} ${isGuild ? 'min-w-[860px]' : ''} items-center border-t border-zinc-100 px-3 py-1.5 text-sm ${idx % 2 === 1 ? 'bg-zinc-50/60' : ''}`}
+                        className={`grid ${gridCols} ${isGuild ? 'min-w-[860px]' : ''} items-center border-t border-zinc-100 pr-3 text-sm ${idx % 2 === 1 ? 'bg-zinc-50' : 'bg-white'}`}
                       >
-                        <div className="font-medium text-zinc-800">{member.name}</div>
-                        <div className="px-1">
+                        {/* 가로로 밀린 칸을 가리도록 불투명 배경 + 행 높이 전체 */}
+                        <div className="sticky left-0 z-10 flex items-center self-stretch bg-inherit py-1.5 pl-3 font-medium text-zinc-800">{member.name}</div>
+                        <div className="px-1 py-1.5">
                           <Input
                             type="number"
                             inputMode="numeric"
